@@ -93,7 +93,7 @@ jobs:
   publish:
     name: Publish tested release
     needs: [bridge, image]
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    if: github.repository == 'bilezhou/guotrace-docker' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -135,3 +135,55 @@ jobs:
           python3 tools/release_notes.py "$version" > "$RUNNER_TEMP/notes.md"
           gh release create "v$version" "${files[@]}" assets/SHA256SUMS --target "$GITHUB_SHA" --title "裹迹 Docker v$version" --notes-file "$RUNNER_TEMP/notes.md" --latest
           git push origin HEAD:refs/heads/stable
+
+  ghcr:
+    name: Publish tested runtime images to GHCR
+    needs: [bridge, image]
+    if: github.repository == 'rayyume/guotrace-docker' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      IMAGE: ghcr.io/rayyume/guotrace-docker
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: image-*
+          merge-multiple: true
+      - name: Push both tested architectures and verify the index
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" != "$GITHUB_SHA" ]]; then
+            echo "Superseded commit, no publication."
+            exit 0
+          fi
+          version=$(gh api "repos/$GITHUB_REPOSITORY/contents/custom_components/guotrace_bridge/manifest.json?ref=$GITHUB_SHA" --jq .content | base64 -d | jq -r .version)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          refs=()
+          for arch in amd64 arm64; do
+            docker load -i "guotrace-$arch.tar.gz"
+            src="guotrace-release:$version-$arch"
+            [[ "$(docker inspect --format '{{.Os}}/{{.Architecture}}' "$src")" == "linux/$arch" ]]
+            [[ "$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$src")" == "$GITHUB_SHA" ]]
+            ref="$IMAGE:sha-$GITHUB_SHA-$arch"
+            docker tag "$src" "$ref"
+            docker push "$ref"
+            refs+=("$ref")
+          done
+          docker buildx imagetools create -t "$IMAGE:sha-$GITHUB_SHA" "${refs[@]}"
+          docker buildx imagetools inspect --raw "$IMAGE:sha-$GITHUB_SHA" | jq -e '
+            [.manifests[].platform | .os + "/" + .architecture] | sort == ["linux/amd64","linux/arm64"]'
+          docker buildx imagetools create -t "$IMAGE:latest" -t "$IMAGE:v$version" "$IMAGE:sha-$GITHUB_SHA"
+          for tag in "sha-$GITHUB_SHA" "v$version" latest; do
+            docker buildx imagetools inspect "$IMAGE:$tag" | tee "$tag.txt"
+            awk '/^Digest:/ {print $2}' "$tag.txt" > "$tag.digest"
+            grep -Eq '^sha256:[0-9a-f]{64}$' "$tag.digest"
+            cmp "sha-$GITHUB_SHA.digest" "$tag.digest"
+          done
+          echo "$IMAGE@$(cat latest.digest)" >> "$GITHUB_STEP_SUMMARY"
